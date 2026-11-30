@@ -603,3 +603,89 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
 export function dataScript(radar: RadarData): string {
   return `window.RADAR=${JSON.stringify(radar)};\n`;
 }
+
+/** A board's summary for the run log: counts, the top rows, and the category and chain spread. */
+export interface BoardSummary {
+  rows: number;
+  watchlistRows: number;
+  earlyRows: number;
+  totalImpliedUsd: number;
+  medianImpliedUsd: number;
+  top: { rank: number; slug: string; name: string; impliedUsd: number }[];
+  categories: { category: string; rows: number; totalImpliedUsd: number }[];
+  chains: { chain: string; rows: number }[];
+}
+
+/** The board reduced to its summary: totals, the top five, and where the value sits. */
+export function summarizeBoard(board: BoardRow[], snapshot: Snapshot): BoardSummary {
+  const watchlistRows = board.filter((r) => snapshot.watchlist.includes(r.slug)).length;
+  const earlyRows = board.length - watchlistRows;
+  const implied = board.map((r) => r.implied_value_usd).sort((a, b) => a - b);
+  const totalImpliedUsd = implied.reduce((sum, v) => sum + v, 0);
+  const medianImpliedUsd = implied.length === 0 ? 0 : implied[Math.floor(implied.length / 2)]!;
+  const top = board.slice(0, 5).map((r) => ({ rank: r.rank, slug: r.slug, name: r.name, impliedUsd: r.implied_value_usd }));
+  const byCategory = new Map<string, { rows: number; totalImpliedUsd: number }>();
+  for (const row of board) {
+    const key = row.category ?? 'Other';
+    const current = byCategory.get(key) ?? { rows: 0, totalImpliedUsd: 0 };
+    current.rows += 1;
+    current.totalImpliedUsd += row.implied_value_usd;
+    byCategory.set(key, current);
+  }
+  const categories = [...byCategory.entries()]
+    .map(([category, value]) => ({ category, rows: value.rows, totalImpliedUsd: value.totalImpliedUsd }))
+    .sort((a, b) => b.totalImpliedUsd - a.totalImpliedUsd);
+  const byChain = new Map<string, number>();
+  for (const row of board) {
+    for (const chain of row.chains) byChain.set(chain, (byChain.get(chain) ?? 0) + 1);
+  }
+  const chains = [...byChain.entries()]
+    .map(([chain, rows]) => ({ chain, rows }))
+    .sort((a, b) => b.rows - a.rows);
+  return { rows: board.length, watchlistRows, earlyRows, totalImpliedUsd, medianImpliedUsd, top, categories, chains };
+}
+
+/** The category holding the most implied value, or null when the board is empty. */
+export function topCategory(summary: BoardSummary): { category: string; rows: number; totalImpliedUsd: number } | null {
+  return summary.categories.length === 0 ? null : summary.categories[0]!;
+}
+
+/** The chain the most ranked protocols name, or null when the board is empty. */
+export function topChain(summary: BoardSummary): { chain: string; rows: number } | null {
+  return summary.chains.length === 0 ? null : summary.chains[0]!;
+}
+
+/** A board summary as lines for the run log, most valuable first. */
+export function formatSummary(summary: BoardSummary): string[] {
+  const lines: string[] = [];
+  lines.push(
+    `board: ${summary.rows} rows (${summary.watchlistRows} watchlist, ${summary.earlyRows} early), ` +
+      `$${summary.totalImpliedUsd.toLocaleString('en-US')} implied in total, ` +
+      `median $${summary.medianImpliedUsd.toLocaleString('en-US')}`,
+  );
+  for (const entry of summary.top) {
+    lines.push(`  #${entry.rank} ${entry.name} (${entry.slug}): $${entry.impliedUsd.toLocaleString('en-US')}`);
+  }
+  const leadingCategory = topCategory(summary);
+  if (leadingCategory !== null) {
+    lines.push(
+      `  leading category: ${leadingCategory.category} (${leadingCategory.rows} rows, ` +
+        `$${leadingCategory.totalImpliedUsd.toLocaleString('en-US')} implied)`,
+    );
+  }
+  const leadingChain = topChain(summary);
+  if (leadingChain !== null) {
+    lines.push(`  leading chain: ${leadingChain.chain} (${leadingChain.rows} rows)`);
+  }
+  const categoryList = summary.categories
+    .slice(0, 5)
+    .map((c) => `${c.category} ${c.rows}`)
+    .join(', ');
+  if (categoryList.length > 0) lines.push(`  top categories: ${categoryList}`);
+  const chainList = summary.chains
+    .slice(0, 5)
+    .map((c) => `${c.chain} ${c.rows}`)
+    .join(', ');
+  if (chainList.length > 0) lines.push(`  top chains: ${chainList}`);
+  return lines;
+}
