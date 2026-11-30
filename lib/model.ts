@@ -614,6 +614,25 @@ export interface BoardSummary {
   top: { rank: number; slug: string; name: string; impliedUsd: number }[];
   categories: { category: string; rows: number; totalImpliedUsd: number }[];
   chains: { chain: string; rows: number }[];
+  bands: { band: string; rows: number; totalImpliedUsd: number }[];
+  topTenShare: number;
+}
+
+/** The TVL band a protocol's TVL falls in, for the summary's spread. */
+export function tvlBand(tvlUsd: number): string {
+  if (tvlUsd >= 10_000_000_000) return '$10B+';
+  if (tvlUsd >= 1_000_000_000) return '$1B-$10B';
+  if (tvlUsd >= 100_000_000) return '$100M-$1B';
+  return 'under $100M';
+}
+
+/** The share of a board's total implied value its top ten rows hold, 0..1. */
+export function topTenShare(board: BoardRow[]): number {
+  if (board.length === 0) return 0;
+  const total = board.reduce((sum, r) => sum + r.implied_value_usd, 0);
+  if (total <= 0) return 0;
+  const topTen = board.slice(0, 10).reduce((sum, r) => sum + r.implied_value_usd, 0);
+  return Math.round((topTen / total) * 1000) / 1000;
 }
 
 /** The board reduced to its summary: totals, the top five, and where the value sits. */
@@ -642,7 +661,30 @@ export function summarizeBoard(board: BoardRow[], snapshot: Snapshot): BoardSumm
   const chains = [...byChain.entries()]
     .map(([chain, rows]) => ({ chain, rows }))
     .sort((a, b) => b.rows - a.rows);
-  return { rows: board.length, watchlistRows, earlyRows, totalImpliedUsd, medianImpliedUsd, top, categories, chains };
+  const byBand = new Map<string, { rows: number; totalImpliedUsd: number }>();
+  for (const row of board) {
+    const band = tvlBand(row.tvl_usd);
+    const current = byBand.get(band) ?? { rows: 0, totalImpliedUsd: 0 };
+    current.rows += 1;
+    current.totalImpliedUsd += row.implied_value_usd;
+    byBand.set(band, current);
+  }
+  const bandOrder = ['$10B+', '$1B-$10B', '$100M-$1B', 'under $100M'];
+  const bands = bandOrder
+    .filter((band) => byBand.has(band))
+    .map((band) => ({ band, rows: byBand.get(band)!.rows, totalImpliedUsd: byBand.get(band)!.totalImpliedUsd }));
+  return {
+    rows: board.length,
+    watchlistRows,
+    earlyRows,
+    totalImpliedUsd,
+    medianImpliedUsd,
+    top,
+    categories,
+    chains,
+    bands,
+    topTenShare: topTenShare(board),
+  };
 }
 
 /** The category holding the most implied value, or null when the board is empty. */
@@ -687,5 +729,10 @@ export function formatSummary(summary: BoardSummary): string[] {
     .map((c) => `${c.chain} ${c.rows}`)
     .join(', ');
   if (chainList.length > 0) lines.push(`  top chains: ${chainList}`);
+  const bandList = summary.bands
+    .map((b) => `${b.band} ${b.rows} rows ($${b.totalImpliedUsd.toLocaleString('en-US')})`)
+    .join(', ');
+  if (bandList.length > 0) lines.push(`  by TVL: ${bandList}`);
+  lines.push(`  top ten hold ${(summary.topTenShare * 100).toFixed(1)}% of the board's implied value`);
   return lines;
 }
