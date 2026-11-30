@@ -616,6 +616,7 @@ export interface BoardSummary {
   chains: { chain: string; rows: number }[];
   bands: { band: string; rows: number; totalImpliedUsd: number }[];
   topTenShare: number;
+  extremes: BoardExtremes;
 }
 
 /** The TVL band a protocol's TVL falls in, for the summary's spread. */
@@ -684,6 +685,7 @@ export function summarizeBoard(board: BoardRow[], snapshot: Snapshot): BoardSumm
     chains,
     bands,
     topTenShare: topTenShare(board),
+    extremes: boardExtremes(board),
   };
 }
 
@@ -695,6 +697,31 @@ export function topCategory(summary: BoardSummary): { category: string; rows: nu
 /** The chain the most ranked protocols name, or null when the board is empty. */
 export function topChain(summary: BoardSummary): { chain: string; rows: number } | null {
   return summary.chains.length === 0 ? null : summary.chains[0]!;
+}
+
+/** The board's extremes: the highest and lowest implied values, and the oldest and newest listings. */
+export interface BoardExtremes {
+  highest: { slug: string; name: string; impliedUsd: number } | null;
+  lowest: { slug: string; name: string; impliedUsd: number } | null;
+  oldest: { slug: string; name: string; ageDays: number } | null;
+  newest: { slug: string; name: string; ageDays: number } | null;
+}
+
+/** The board's extremes, from its rows alone. */
+export function boardExtremes(board: BoardRow[]): BoardExtremes {
+  if (board.length === 0) return { highest: null, lowest: null, oldest: null, newest: null };
+  const byImplied = [...board].sort((a, b) => b.implied_value_usd - a.implied_value_usd);
+  const highest = byImplied[0]!;
+  const lowest = byImplied[byImplied.length - 1]!;
+  const dated = board.filter((r) => r.age_days !== null).sort((a, b) => (b.age_days ?? 0) - (a.age_days ?? 0));
+  const oldest = dated.length === 0 ? null : dated[0]!;
+  const newest = dated.length === 0 ? null : dated[dated.length - 1]!;
+  return {
+    highest: { slug: highest.slug, name: highest.name, impliedUsd: highest.implied_value_usd },
+    lowest: { slug: lowest.slug, name: lowest.name, impliedUsd: lowest.implied_value_usd },
+    oldest: oldest === null ? null : { slug: oldest.slug, name: oldest.name, ageDays: oldest.age_days! },
+    newest: newest === null ? null : { slug: newest.slug, name: newest.name, ageDays: newest.age_days! },
+  };
 }
 
 /** A board summary as lines for the run log, most valuable first. */
@@ -734,5 +761,15 @@ export function formatSummary(summary: BoardSummary): string[] {
     .join(', ');
   if (bandList.length > 0) lines.push(`  by TVL: ${bandList}`);
   lines.push(`  top ten hold ${(summary.topTenShare * 100).toFixed(1)}% of the board's implied value`);
+  const extremes = summary.extremes;
+  if (extremes.lowest !== null) {
+    lines.push(`  lowest implied: ${extremes.lowest.name} (${extremes.lowest.slug}): $${extremes.lowest.impliedUsd.toLocaleString('en-US')}`);
+  }
+  if (extremes.oldest !== null) {
+    lines.push(`  oldest listing: ${extremes.oldest.name} (${extremes.oldest.slug}), ${extremes.oldest.ageDays} days`);
+  }
+  if (extremes.newest !== null) {
+    lines.push(`  newest listing: ${extremes.newest.name} (${extremes.newest.slug}), ${extremes.newest.ageDays} days`);
+  }
   return lines;
 }
