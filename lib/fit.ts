@@ -406,6 +406,109 @@ export function validate(snapshot: Snapshot): Validation {
   };
 }
 
+// ---------- rank intervals: peer-resampling bootstrap over both fits ----------
+
+/** One row's rank uncertainty over bootstrap refits: the 80% rank interval, the median rank,
+ *  the 80% expected-value interval, and how often the row held a top-ten place. */
+export interface RankInterval {
+  rank_p10: number;
+  rank_p50: number;
+  rank_p90: number;
+  ev_p10: number;
+  ev_p90: number;
+  top10_share: number;
+}
+
+/** The bootstrap as the board states it: repetitions, how often the point rank fell inside its
+ *  own interval, and the median interval width in ranks. */
+export interface BootstrapSummary {
+  reps: number;
+  coverage: number;
+  median_width: number;
+}
+
+/** A deterministic 32-bit generator (mulberry32): the same seed draws the same resamples. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** The q-quantile of a sample, by the same floor rule every run. */
+function quantileOf(sample: number[], q: number): number {
+  const s = [...sample].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.max(0, Math.floor(q * s.length)))]!;
+}
+
+/**
+ * Rank intervals from 200 peer-resampling refits. Each repetition resamples all protocols with
+ * replacement, refits the value curve on the resampled peers and the odds on the resampled
+ * protocols (the odds category set held at the snapshot's own, so a resample cannot invent or
+ * drop a category), rescores the ranked protocols, and records each one's rank and expected
+ * value. The seed is a hash of the ranked slugs in rank order, advanced per repetition, so two
+ * builds draw the same resamples and write the same intervals. The point ranks are the ranked
+ * list's own order; coverage counts how many fall inside their p10-p90 interval.
+ */
+/** How many bootstrap refits stand behind every shipped rank interval. */
+export const BOOTSTRAP_REPS = 200;
+
+export function bootstrapRanks(
+  snapshot: Snapshot,
+  fit: Radar3,
+  ranked: SnapshotProtocol[],
+  reps = BOOTSTRAP_REPS,
+): { intervals: Map<string, RankInterval>; summary: BootstrapSummary } {
+  const asOf = snapshot.as_of;
+  const n = snapshot.protocols.length;
+  const seedBase = createHash('sha256').update(ranked.map((p) => p.slug).join(',')).digest();
+  const rankSamples = new Map<string, number[]>(ranked.map((p) => [p.slug, []]));
+  const evSamples = new Map<string, number[]>(ranked.map((p) => [p.slug, []]));
+  for (let b = 0; b < reps; b++) {
+    const rand = mulberry32((seedBase.readUInt32BE(0) ^ Math.imul(b + 1, 0x9e3779b1)) >>> 0);
+    const resampled = Array.from({ length: n }, () => snapshot.protocols[Math.floor(rand() * n)]!);
+    const value = fitValue(resampled.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0), asOf, []);
+    const odds = fitOdds(resampled, asOf, fit.odds.categories);
+    const scored = ranked
+      .map((p) => ({ slug: p.slug, ev: Math.max(1, Math.round(launchValue(value, p, asOf) * forwardOdds(odds, p, asOf))) }))
+      .sort((a, c) => c.ev - a.ev || (a.slug < c.slug ? -1 : a.slug > c.slug ? 1 : 0));
+    scored.forEach((s, i) => {
+      rankSamples.get(s.slug)!.push(i + 1);
+      evSamples.get(s.slug)!.push(s.ev);
+    });
+  }
+  const intervals = new Map<string, RankInterval>();
+  let covered = 0;
+  const widths: number[] = [];
+  ranked.forEach((p, i) => {
+    const rs = rankSamples.get(p.slug)!;
+    const es = evSamples.get(p.slug)!;
+    const iv: RankInterval = {
+      rank_p10: quantileOf(rs, 0.1),
+      rank_p50: quantileOf(rs, 0.5),
+      rank_p90: quantileOf(rs, 0.9),
+      ev_p10: quantileOf(es, 0.1),
+      ev_p90: quantileOf(es, 0.9),
+      top10_share: Math.round((rs.filter((x) => x <= 10).length / rs.length) * 1000) / 1000,
+    };
+    intervals.set(p.slug, iv);
+    if (i + 1 >= iv.rank_p10 && i + 1 <= iv.rank_p90) covered++;
+    widths.push(iv.rank_p90 - iv.rank_p10);
+  });
+  widths.sort((a, b) => a - b);
+  return {
+    intervals,
+    summary: {
+      reps,
+      coverage: Math.round((covered / ranked.length) * 10000) / 10000,
+      median_width: widths[Math.floor(widths.length / 2)]!,
+    },
+  };
+}
+
 /** The fitted radar-3 model: value fit, odds fit, and the validation that ships with the board. */
 export interface Radar3 {
   value: ValueFit;
