@@ -17,7 +17,10 @@
 //
 // No protocol name is ever special-cased: the same functions score every row, and both fits are
 // computed from the snapshot at run time, never written by hand. The validation that kept and
-// dropped each term ships in the data, so the page shows the tests beside the board.
+// dropped each term ships in the data, so the page shows the tests beside the board. Every row
+// also carries a rank interval from 200 peer-resampling refits of both models and a size-versus-
+// odds split of its value against the median ranked row, so a fragile rank and a one-legged
+// value are visible on the board, not hidden behind the point estimate.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -42,7 +45,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-import { fitRadar3, forwardOdds, launchValue, type Radar3, type Validation } from './fit.ts';
+import { BOOTSTRAP_REPS, bootstrapRanks, fitRadar3, forwardOdds, launchValue, type BootstrapSummary, type Radar3, type Validation } from './fit.ts';
 import { FARM_ASSUMPTIONS, farmPlan, farmVerdict, type FarmBlock } from './farm.ts';
 
 /** The model's version label: the dashboard names it. */
@@ -71,6 +74,16 @@ export interface BoardRow {
     launch_value_usd: number;
     odds_1y: number;
     expected_value_usd: number;
+    /** Rank uncertainty over 200 bootstrap refits (lib/fit.ts): the 80% interval and median. */
+    rank_p10: number;
+    rank_p50: number;
+    rank_p90: number;
+    ev_p10_usd: number;
+    ev_p90_usd: number;
+    top10_share: number;
+    /** What moves this row's value against the median ranked row: size and odds multipliers. */
+    size_x: number;
+    odds_x: number;
   };
   farm: FarmBlock;
   farm_steps: string[];
@@ -91,6 +104,14 @@ export interface RadarRow {
   implied_value_usd: number;
   launch_value_usd: number;
   odds_1y: number;
+  rank_p10: number;
+  rank_p50: number;
+  rank_p90: number;
+  ev_p10_usd: number;
+  ev_p90_usd: number;
+  top10_share: number;
+  size_x: number;
+  odds_x: number;
   farm: FarmBlock;
   farm_steps: string[];
 }
@@ -129,6 +150,15 @@ export interface FitBlock {
   odds_weights: number[];
   odds_categories: string[];
   validation: Validation;
+  /** The bootstrap behind every row's rank interval: repetitions, coverage, median width. */
+  bootstrap: BootstrapSummary;
+  /** The median ranked row the drivers are measured against, so the page recomputes them. */
+  drivers: {
+    lt_median: number;
+    logodds_median: number;
+    median_launch_usd: number;
+    median_odds: number;
+  };
 }
 
 /** One protocol of the shipped universe, compact: [slug, category, tvl, change_7d, mcap, age_days,
@@ -242,8 +272,21 @@ export function buildBoard(snapshot: Snapshot, fit: Radar3): BoardRow[] {
     return { p, v, age: ageDays(snapshot.as_of, p.listed_at) };
   });
   scored.sort((a, b) => b.v.ev - a.v.ev || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+
+  // Rank uncertainty and value drivers, from the ranked list itself. The bootstrap refits both
+  // models on peer resamples (lib/fit.ts); the drivers split each row's log expected value
+  // against the median ranked row into a size part (the fitted curve at its TVL) and an odds
+  // part, computed from the shipped launch and odds figures so the page recomputes them exactly.
+  const { intervals } = bootstrapRanks(snapshot, fit, scored.map((s) => s.p));
+  const lts = scored.map((s) => Math.log10(Math.max(s.p.tvl_usd, 1)));
+  const logOdds = scored.map((s) => Math.log10(Math.max(round4(s.v.odds), 1e-9)));
+  const medianOf = (arr: number[]): number => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)]!;
+  const ltMedian = medianOf(lts);
+  const logOddsMedian = medianOf(logOdds);
+
   return scored.map((s, i) => {
     const plan = farmPlan(s.p, s.age, s.v.ev, round4(s.v.odds), snapshot.as_of);
+    const iv = intervals.get(s.p.slug)!;
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -263,6 +306,14 @@ export function buildBoard(snapshot: Snapshot, fit: Radar3): BoardRow[] {
         launch_value_usd: Math.round(s.v.launch),
         odds_1y: round4(s.v.odds),
         expected_value_usd: s.v.ev,
+        rank_p10: iv.rank_p10,
+        rank_p50: iv.rank_p50,
+        rank_p90: iv.rank_p90,
+        ev_p10_usd: iv.ev_p10,
+        ev_p90_usd: iv.ev_p90,
+        top10_share: iv.top10_share,
+        size_x: round3(10 ** (fit.value.sizeCoef * (lts[i]! - ltMedian))),
+        odds_x: round3(10 ** (logOdds[i]! - logOddsMedian)),
       },
       farm: plan.farm,
       farm_steps: plan.steps,
@@ -271,6 +322,20 @@ export function buildBoard(snapshot: Snapshot, fit: Radar3): BoardRow[] {
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+const round3 = (n: number): number => Math.round(n * 1e3) / 1e3;
+
+/** The driver medians of a built board, recomputed from its shipped figures: the page's copy. */
+export function driverMedians(board: BoardRow[], fit: Radar3): FitBlock['drivers'] {
+  const medianOf = (arr: number[]): number => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)]!;
+  const lt = medianOf(board.map((r) => Math.log10(Math.max(r.tvl_usd, 1))));
+  const lo = medianOf(board.map((r) => Math.log10(Math.max(r.model.odds_1y, 1e-9))));
+  return {
+    lt_median: lt,
+    logodds_median: lo,
+    median_launch_usd: Math.round(10 ** (fit.value.intercept + fit.value.sizeCoef * lt)),
+    median_odds: round4(10 ** lo),
+  };
+}
 
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
@@ -305,6 +370,14 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     launch_value_usd: row.model.launch_value_usd,
     odds_1y: row.model.odds_1y,
+    rank_p10: row.model.rank_p10,
+    rank_p50: row.model.rank_p50,
+    rank_p90: row.model.rank_p90,
+    ev_p10_usd: row.model.ev_p10_usd,
+    ev_p90_usd: row.model.ev_p90_usd,
+    top10_share: row.model.top10_share,
+    size_x: row.model.size_x,
+    odds_x: row.model.odds_x,
     farm: row.farm,
     farm_steps: row.farm_steps,
   };
@@ -363,6 +436,12 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       odds_weights: fit.odds.weights,
       odds_categories: fit.odds.categories,
       validation: fit.validation,
+      bootstrap: {
+        reps: BOOTSTRAP_REPS,
+        coverage: Math.round((board.filter((r) => r.rank >= r.model.rank_p10 && r.rank <= r.model.rank_p90).length / board.length) * 10000) / 10000,
+        median_width: [...board.map((r) => r.model.rank_p90 - r.model.rank_p10)].sort((a, b) => a - b)[Math.floor(board.length / 2)]!,
+      },
+      drivers: driverMedians(board, fit),
     },
     farm_assumptions: FARM_ASSUMPTIONS,
     watchlist_size: snapshot.watchlist.length,
@@ -448,6 +527,14 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (Math.abs(again.net_usd - r.farm.net_usd) > 0.01 || Math.abs(again.break_even_pool_share - r.farm.break_even_pool_share) > 0.0001) {
       return `${r.slug} farm arithmetic does not recompute: net ${r.farm.net_usd} vs ${again.net_usd}`;
     }
+    // The rank interval and the value drivers must be sane against the board they sit on.
+    const m = r.model;
+    if (!(m.rank_p10 >= 1 && m.rank_p10 <= m.rank_p50 && m.rank_p50 <= m.rank_p90 && m.rank_p90 <= board.length)) {
+      return `${r.slug} rank interval ${m.rank_p10}-${m.rank_p50}-${m.rank_p90} is not inside 1..${board.length}`;
+    }
+    if (!(m.ev_p10_usd >= 1 && m.ev_p10_usd <= m.ev_p90_usd)) return `${r.slug} EV interval ${m.ev_p10_usd}..${m.ev_p90_usd} is inverted`;
+    if (!(m.top10_share >= 0 && m.top10_share <= 1)) return `${r.slug} top10_share ${m.top10_share} is outside 0..1`;
+    if (!(m.size_x > 0 && m.odds_x > 0)) return `${r.slug} drivers size_x ${m.size_x} odds_x ${m.odds_x} must be positive`;
   }
   return null;
 }
