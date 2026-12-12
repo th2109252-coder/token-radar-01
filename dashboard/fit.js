@@ -1,33 +1,25 @@
-// Token Radar's fitted model, radar-3, shared by the page: this file is the fitting code itself.
-// main.ts fits the same functions at build time (lib/fit.ts); the page loads this file, refits
-// from the shipped universe rows, and shows the refit beside the shipped coefficients. When the
-// two agree, the board's numbers are the page's numbers: one model run twice, not two alike ones.
-//   launch value  log10(mcap) = a + b * log10(tvl), least squares on the protocols that already
-//                 trade. Candidate terms (quadratic size, category offsets, growth, age) and a
-//                 deterministic noise placebo are each tested under two holdouts and dropped.
-//   launch odds   P(has token | size, growth, age, category), logistic regression on all 758
-//                 protocols, read forward given no token so far: (F(age+365)-F(age))/(1-F(age)).
-// Validation ships in the data and is recomputed here: five-fold cross-validation with slug-hash
-// folds, walk-forward from older listings to newer. A term is kept only when it cuts held-out
-// log-RMSE by at least 0.5% under both. Implied value = launch value x forward odds.
+// Token Radar's fitted model (radar-3), shared by the page: the fitting code itself. main.ts
+// fits the same functions at build time (lib/fit.ts); the page refits from the shipped universe
+// and shows the refit beside the shipped coefficients. Launch value: log10(mcap) = a + b*log10(tvl)
+// on traded peers, candidate terms and a noise placebo tested under two holdouts and dropped.
+// Launch odds: logistic P(has token) on all 758, read forward given none so far. A term is kept
+// only when both holdouts improve by 0.5%. Implied value = launch value x forward odds.
 (function () {
   'use strict';
 
-  // SHA-256 (FIPS 180-4), synchronous: fold and placebo assignments hash the slug, the same
-  // hashes the build computes. Constants are the fractional parts of the cube roots (K) and
-  // square roots (H) of the first primes, as the standard defines them, generated here.
-  var PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311];
+  // SHA-256 (FIPS 180-4): fold and placebo assignments hash the slug, as the build does.
+  // Constants are the fractional cube/square roots of the first primes, generated here.
+  var PRIMES = [];
+  for (var pn = 2; PRIMES.length < 64; pn++) {
+    var isPrime = true;
+    for (var pi = 0; pi < PRIMES.length && PRIMES[pi] * PRIMES[pi] <= pn; pi++) if (pn % PRIMES[pi] === 0) { isPrime = false; break; }
+    if (isPrime) PRIMES.push(pn);
+  }
   var frac32 = function (x) { return Math.floor((x - Math.floor(x)) * 4294967296) | 0; };
   var K = PRIMES.map(function (p) { return frac32(Math.cbrt(p)); });
   var H0 = PRIMES.slice(0, 8).map(function (p) { return frac32(Math.sqrt(p)); });
   function sha256hex(str) {
-    var bytes = [], i;
-    for (i = 0; i < str.length; i++) {
-      var c = str.charCodeAt(i);
-      if (c < 128) bytes.push(c);
-      else if (c < 2048) bytes.push(192 | (c >> 6), 128 | (c & 63));
-      else bytes.push(224 | (c >> 12), 128 | ((c >> 6) & 63), 128 | (c & 63));
-    }
+    var bytes = Array.from(new TextEncoder().encode(str));
     var bitLen = bytes.length * 8;
     bytes.push(128);
     while (bytes.length % 64 !== 56) bytes.push(0);
@@ -53,7 +45,7 @@
     return H.map(function (x) { return ('0000000' + (x >>> 0).toString(16)).slice(-8); }).join('');
   }
 
-  // Universe rows ship compact: [slug, category, tvl, change_7d, mcap, age_days, pre_token].
+  // Universe rows: [slug, category, tvl, change_7d, mcap, age_days, pre_token].
   function rowsOf(universe) {
     return universe.map(function (u) { return { slug: u[0], cat: u[1] || 'Other', tvl: u[2], g7: u[3], mcap: u[4], age: u[5], pre: u[6] === 1 }; });
   }
@@ -62,7 +54,7 @@
   function foldOf(slug) { return parseInt(sha256hex('fold:' + slug).slice(0, 8), 16) % 5; }
   function peersOf(rows) { return rows.filter(function (r) { return r.mcap !== null && r.mcap > 0 && r.tvl > 0; }); }
 
-  // Small dense linear algebra, deterministic: Gaussian elimination and ridge regression.
+  // Dense linear algebra: Gaussian elimination, ridge regression.
   function solve(A, b) {
     var n = b.length, col, r, c;
     var M = A.map(function (row, i) { return row.concat([b[i]]); });
@@ -97,7 +89,8 @@
     return Object.keys(counts).filter(function (c) { return counts[c] >= min; }).sort();
   }
 
-  // Launch value: the size curve, with candidate terms the validation tests and drops.
+  function catPush(row, r, cats) { cats.forEach(function (c) { row.push(r.cat === c ? 1 : 0); }); }
+  // Launch value: size curve plus candidate terms.
   function valueRow(r, terms, cats) {
     var lt = Math.log10(Math.max(r.tvl, 1));
     var row = [1, lt];
@@ -105,7 +98,7 @@
     if (terms.indexOf('growth') >= 0) row.push(growthOf(r));
     if (terms.indexOf('age') >= 0) row.push(Math.log1p(r.age === null ? 0 : r.age));
     if (terms.indexOf('noise') >= 0) row.push(noiseOf(r));
-    cats.forEach(function (c) { row.push(r.cat === c ? 1 : 0); });
+    catPush(row, r, cats);
     return row;
   }
   function fitValue(rows, terms) {
@@ -116,11 +109,11 @@
   }
   function launchValue(fit, r) { return Math.pow(10, dot(fit.weights, valueRow(r, fit.terms, fit.categories))); }
 
-  // Launch odds: logistic P(has token), read forward given no token so far.
+  // Launch odds: logistic P(has token), read forward.
   function oddsRow(r, cats, ageOverride) {
     var age = ageOverride !== undefined ? ageOverride : (r.age === null ? 0 : r.age);
     var row = [1, Math.log10(Math.max(r.tvl, 1)), growthOf(r), Math.log1p(age), r.age === null ? 1 : 0];
-    cats.forEach(function (c) { row.push(r.cat === c ? 1 : 0); });
+    catPush(row, r, cats);
     return row;
   }
   function fitLogit(X, y) {
@@ -142,10 +135,11 @@
     }
     return w;
   }
+  function yOf(rows) { return rows.map(function (r) { return r.pre ? 0 : 1; }); }
   function fitOdds(rows, cats) {
     var X = rows.map(function (r) { return oddsRow(r, cats); });
-    var y = rows.map(function (r) { return r.pre ? 0 : 1; });
-    var ages = rows.map(function (r) { return r.age; }).filter(function (a) { return a !== null; }).sort(function (a, b) { return a - b; });
+    var y = yOf(rows);
+    var ages = rows.map(function (r) { return r.age; }).filter(function (a) { return a !== null; }).sort(asc);
     return { weights: fitLogit(X, y), categories: cats, trained: rows.length, medianAge: ages.length === 0 ? 365 : ages[Math.floor(ages.length / 2)] };
   }
   function tokenShareBy(fit, r, age) { return 1 / (1 + Math.exp(-dot(fit.weights, oddsRow(r, fit.categories, age)))); }
@@ -155,18 +149,19 @@
     return f0 >= 1 ? 0 : Math.min(1, Math.max(0, (f1 - f0) / (1 - f0)));
   }
 
-  // Validation: dual holdout scores, the radar-2 baseline, term table, odds AUCs.
+  // Validation: dual holdouts, radar-2 baseline, term table, AUCs.
+  var asc = function (a, b) { return a - b; };
+  function rankOf(vals, base) {
+    var r = new Array(vals.length).fill(0);
+    vals.map(function (v, i) { return [v, i]; }).sort(function (a, b) { return a[0] - b[0]; })
+      .forEach(function (pair, k) { r[pair[1]] = k + base; });
+    return r;
+  }
   function scoreOf(pred, rows) {
     var le = rows.map(function (r, i) { return Math.log10(Math.max(pred[i], 1e-9)) - Math.log10(r.mcap); });
     var rmse = Math.sqrt(le.reduce(function (s, v) { return s + v * v; }, 0) / le.length);
-    var abs = le.map(Math.abs).sort(function (a, b) { return a - b; });
-    function rankOf(vals) {
-      var r = new Array(vals.length).fill(0);
-      vals.map(function (v, i) { return [v, i]; }).sort(function (a, b) { return a[0] - b[0]; })
-        .forEach(function (pair, k) { r[pair[1]] = k; });
-      return r;
-    }
-    var rp = rankOf(pred), ry = rankOf(rows.map(function (r) { return r.mcap; }));
+    var abs = le.map(Math.abs).sort(asc);
+    var rp = rankOf(pred, 0), ry = rankOf(rows.map(function (r) { return r.mcap; }), 0);
     var mp = rp.reduce(function (s, v) { return s + v; }, 0) / rp.length;
     var my = ry.reduce(function (s, v) { return s + v; }, 0) / ry.length;
     var cov = 0, vp = 0, vy = 0, i;
@@ -183,10 +178,11 @@
     }
     return rows.map(function (r) { return pred[r.slug]; });
   }
+  function foldScore(rows, fitFn, predFn) { return scoreOf(foldPredict(rows, fitFn, predFn), rows); }
   function valueH1(rows, terms) {
-    return scoreOf(foldPredict(rows, function (train) { return fitValue(train, terms); }, function (fit, r) { return launchValue(fit, r); }), rows);
+    return foldScore(rows, function (train) { return fitValue(train, terms); }, function (fit, r) { return launchValue(fit, r); });
   }
-  // Walk-forward: fit the oldest 60% of dated rows, predict the newer 40%.
+  // Walk-forward: fit the oldest 60%, predict the newer 40%.
   function walkForward(dated, fitFn, predFn) {
     var rows = dated.slice().sort(byAgeDescSlug);
     var cut = Math.floor(rows.length * 0.6);
@@ -200,7 +196,7 @@
   }
   function radar2Predict(train, r) {
     var clamp = function (x) { return Math.min(1.5, Math.max(0.02, x)); };
-    var median = function (vals) { var s = vals.slice().sort(function (a, b) { return a - b; }); return s[Math.floor(s.length / 2)]; };
+    var median = function (vals) { var s = vals.slice().sort(asc); return s[Math.floor(s.length / 2)]; };
     var global = clamp(median(train.map(function (q) { return q.mcap / q.tvl; })) || 0.25);
     var byCat = {};
     train.forEach(function (q) { (byCat[q.cat] = byCat[q.cat] || []).push(q.mcap / q.tvl); });
@@ -211,16 +207,14 @@
     return Math.max(1, r.tvl * mult * (1 + growthOf(r) * 0.5) * mm);
   }
   function radar2H1(rows) {
-    return scoreOf(foldPredict(rows, function (train) { return train; }, function (train, r) { return radar2Predict(train, r); }), rows);
+    return foldScore(rows, function (train) { return train; }, function (train, r) { return radar2Predict(train, r); });
   }
   function radar2H2(dated) {
     var wf = walkForward(dated, function (train) { return train; }, function (train, r) { return radar2Predict(train, r); });
     return scoreOf(wf.pred, wf.test);
   }
   function aucOf(scores, y) {
-    var r = new Array(scores.length).fill(0);
-    scores.map(function (v, i) { return [v, i]; }).sort(function (a, b) { return a[0] - b[0]; })
-      .forEach(function (pair, k) { r[pair[1]] = k + 1; });
+    var r = rankOf(scores, 1);
     var nPos = y.filter(function (v) { return v === 1; }).length;
     var sumPos = r.reduce(function (s, v, i) { return s + (y[i] === 1 ? v : 0); }, 0);
     return (sumPos - (nPos * (nPos + 1)) / 2) / (nPos * (y.length - nPos));
@@ -229,7 +223,7 @@
     var scores = foldPredict(rows, function (train) { return fitOdds(train, cats); }, function (fit, r) {
       return 1 / (1 + Math.exp(-dot(fit.weights, oddsRow(r, cats))));
     });
-    return aucOf(scores, rows.map(function (r) { return r.pre ? 0 : 1; }));
+    return aucOf(scores, yOf(rows));
   }
   function oddsH2(rows, cats) {
     var wf = walkForward(rows.filter(function (r) { return r.age !== null; }),
@@ -261,7 +255,7 @@
     };
   }
 
-  // The whole fit from shipped universe rows, in the shape data.js carries as DATA.fit.
+  // The whole fit from universe rows, in DATA.fit's shape.
   function fitAll(universe) {
     var rows = rowsOf(universe);
     var value = fitValue(peersOf(rows), []);
@@ -272,7 +266,7 @@
       validation: validate(rows)
     };
   }
-  // A board row's implied value recomputed from a fit block (shipped or refit).
+  // A row's implied value recomputed from a fit block.
   function impliedFrom(fit, row) {
     var r = { slug: row.slug, cat: row.category || 'Other', tvl: row.tvl_usd, g7: row.change_7d, mcap: row.mcap_usd, age: row.age_days, pre: true };
     var value = { weights: [fit.intercept, fit.size_coef], terms: [], categories: [] };
